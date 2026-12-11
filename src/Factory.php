@@ -56,10 +56,17 @@ final class Factory
 
         return new Runner(
             self::complyRobin($config, $http),
-            new Rotator(self::sources($config, $http), self::destinations($config, $http), mask: $mask, progress: $output),
+            new Rotator(
+                self::sources($config, $http),
+                self::destinations($config, $http),
+                mask: $mask,
+                progress: $output,
+                ownApp: $config->ownLaravelCloudEnvironment === null ? null : new OwnApp($config->ownLaravelCloudEnvironment),
+            ),
             $config->secrets(),
             $output,
             checker: self::checker($config, $http),
+            waitForDeploys: $config->waitForDeploys,
         );
     }
 

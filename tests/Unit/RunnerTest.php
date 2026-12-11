@@ -12,6 +12,7 @@ use ComplyRobin\Runner\LaravelCloud\LaravelCloudClient;
 use ComplyRobin\Runner\LaravelCloud\LaravelCloudDestination;
 use ComplyRobin\Runner\OpenAi\OpenAiClient;
 use ComplyRobin\Runner\OpenAi\OpenAiSource;
+use ComplyRobin\Runner\OwnApp;
 use ComplyRobin\Runner\Rotator;
 use ComplyRobin\Runner\Runner;
 use ComplyRobin\Runner\Tests\Fakes\FakeHttpClient;
@@ -280,6 +281,138 @@ final class RunnerTest extends TestCase
     }
 
     #[Test]
+    public function it_tells_complyrobin_the_key_is_saved_before_it_waits_for_the_redeploy(): void
+    {
+        $this->runner()->run();
+
+        $this->assertSame([[
+            'run' => self::RUN,
+            'outcome' => 'deploying',
+            'waiting' => true,
+            'rotated_at' => '2026-11-17T10:00:00Z',
+            'new_key' => ['id' => 'key_new', 'hint' => 'WXYZ', 'expires_at' => null],
+            'deploying' => [['type' => 'laravel_cloud', 'target' => 'env-1', 'id' => 'dep-1']],
+            'confirm' => [['type' => 'laravel_cloud', 'target' => 'env-1', 'setting' => 'OPENAI_API_KEY', 'ends_with' => 'WXYZ']],
+        ]], $this->progressReports());
+        $this->assertSame(['deploying', 'succeeded'], array_column($this->allReports(), 'outcome'));
+    }
+
+    #[Test]
+    public function it_leaves_the_rest_to_the_next_check_in_when_it_must_not_wait_for_the_redeploy(): void
+    {
+        $this->assertSame(Runner::OK, $this->runner(waitForDeploys: false)->run());
+
+        $this->assertFalse($this->progressReports()[0]['waiting']);
+        $this->assertSame([], $this->reports());
+        $this->assertSame([], $this->http->sentTo('GET', '/deployments/dep-1'));
+        $this->assertSame([], $this->http->sentTo('POST', '/projects/proj_abc/api_keys/'));
+        $this->assertStringContainsString('The old keys are retired at a later check-in', implode("\n", $this->output));
+    }
+
+    #[Test]
+    public function it_waits_after_all_when_complyrobin_does_not_take_the_progress_report(): void
+    {
+        $this->http = $this->replace('POST /runner/reports', FakeHttpClient::json(['message' => 'The outcome is invalid.'], 422), FakeHttpClient::json(['recorded' => true]));
+
+        $this->assertSame(Runner::OK, $this->runner(waitForDeploys: false)->run());
+
+        $this->assertSame('succeeded', $this->reports()[0]['outcome']);
+        $this->assertCount(1, $this->http->sentTo('POST', '/projects/proj_abc/api_keys/'));
+    }
+
+    #[Test]
+    public function it_finishes_a_rotation_an_earlier_check_in_started(): void
+    {
+        $this->http = $this->withFirstClaim($this->finishJob());
+        $this->deploymentIs('deployment.succeeded');
+
+        $this->assertSame(Runner::OK, $this->runner(waitForDeploys: false)->run());
+
+        $this->assertSame([[
+            'run' => self::RUN,
+            'outcome' => 'succeeded',
+            'rotated_at' => '2026-11-17T09:50:00Z',
+            'new_key' => ['id' => 'key_new', 'hint' => 'WXYZ', 'expires_at' => null],
+            'old_keys_expire_at' => '2026-11-19T10:00:00Z',
+            'deployments' => ['dep-1'],
+        ]], $this->allReports());
+        $this->assertSame([], $this->http->sentTo('POST', '/service_accounts/'));
+        $this->assertSame([], $this->http->sentTo('PATCH', '/secrets/'));
+        $this->assertStringEndsWith('/api_keys/key_old', $this->http->sentTo('POST', '/projects/proj_abc/api_keys/')[0]->url);
+    }
+
+    #[Test]
+    public function it_retires_nothing_while_the_redeploy_it_is_finishing_is_still_going(): void
+    {
+        $this->http = $this->withFirstClaim($this->finishJob());
+        $this->deploymentIs('build.running');
+
+        $this->assertSame(Runner::OK, $this->runner(waitForDeploys: false)->run());
+
+        $this->assertSame([], $this->allReports());
+        $this->assertSame([], $this->http->sentTo('POST', '/projects/proj_abc/api_keys/'));
+    }
+
+    #[Test]
+    public function it_gives_up_on_a_redeploy_that_is_still_going_twenty_minutes_after_it_started(): void
+    {
+        $this->http = $this->withFirstClaim($this->finishJob(['since' => '2026-11-17T09:39:00Z']));
+        $this->deploymentIs('build.running');
+
+        $this->assertSame(Runner::ROTATION_FAILED, $this->runner(waitForDeploys: false)->run());
+
+        $this->assertSame('deploy', $this->reports()[0]['step']);
+        $this->assertStringContainsString('was still going after 20 minutes', $this->reports()[0]['message']);
+        $this->assertSame([], $this->http->sentTo('POST', '/projects/proj_abc/api_keys/'));
+    }
+
+    #[Test]
+    public function it_keeps_the_old_keys_when_the_redeploy_it_is_finishing_failed(): void
+    {
+        $this->http = $this->withFirstClaim($this->finishJob());
+        $this->deploymentIs('build.failed');
+
+        $this->assertSame(Runner::ROTATION_FAILED, $this->runner(waitForDeploys: false)->run());
+
+        $this->assertSame(['run' => self::RUN, 'outcome' => 'failed', 'step' => 'deploy'], array_diff_key($this->reports()[0], ['message' => true]));
+        $this->assertSame([], $this->http->sentTo('POST', '/projects/proj_abc/api_keys/'));
+    }
+
+    #[Test]
+    public function it_keeps_the_old_keys_until_its_own_app_runs_on_the_new_key(): void
+    {
+        $this->http = $this->withFirstClaim($this->finishJob());
+        $this->deploymentIs('deployment.succeeded');
+        $setting = 'sk-svcacct-the-old-key-OLD1';
+        $ownApp = new OwnApp('env-1', function (string $name) use (&$setting): ?string {
+            return $name === 'OPENAI_API_KEY' ? $setting : null;
+        });
+
+        $this->runner(waitForDeploys: false, ownApp: $ownApp)->run();
+
+        $this->assertSame([], $this->allReports());
+        $this->assertSame([], $this->http->sentTo('POST', '/projects/proj_abc/api_keys/'));
+
+        $setting = $this->newKey;
+        $this->http = $this->withFirstClaim($this->finishJob());
+        $this->runner(waitForDeploys: false, ownApp: $ownApp)->run();
+
+        $this->assertSame('succeeded', $this->reports()[0]['outcome']);
+        $this->assertCount(1, $this->http->sentTo('POST', '/projects/proj_abc/api_keys/'));
+    }
+
+    #[Test]
+    public function it_does_not_judge_another_apps_setting_by_its_own(): void
+    {
+        $this->http = $this->withFirstClaim($this->finishJob());
+        $this->deploymentIs('deployment.succeeded');
+
+        $this->runner(waitForDeploys: false, ownApp: new OwnApp('env-other', static fn (string $name): ?string => 'sk-a-different-apps-key'))->run();
+
+        $this->assertSame('succeeded', $this->reports()[0]['outcome']);
+    }
+
+    #[Test]
     public function it_follows_a_deployment_laravel_cloud_queued(): void
     {
         $this->http = $this->replace('POST /environments/env-1/deployments', FakeHttpClient::json(['data' => ['id' => 'qd-1', 'type' => 'queuedDeployments', 'attributes' => ['status' => 'pending']]], 202));
@@ -428,7 +561,7 @@ final class RunnerTest extends TestCase
     #[Test]
     public function it_retries_a_report_complyrobin_could_not_take(): void
     {
-        $this->http = $this->replace('POST /runner/reports', new Response(503, ''), FakeHttpClient::json(['recorded' => true]));
+        $this->http = $this->replace('POST /runner/reports', FakeHttpClient::json(['recorded' => true]), new Response(503, ''), FakeHttpClient::json(['recorded' => true]));
 
         $this->assertSame(Runner::OK, $this->runner()->run());
         $this->assertCount(2, $this->reports());
@@ -437,7 +570,7 @@ final class RunnerTest extends TestCase
     #[Test]
     public function it_resends_only_the_essentials_when_complyrobin_refuses_part_of_a_success(): void
     {
-        $this->http = $this->replace('POST /runner/reports', FakeHttpClient::json(['message' => 'Invalid.', 'errors' => ['deployments.0' => ['Looks like a key.']]], 422), FakeHttpClient::json(['recorded' => true]));
+        $this->http = $this->replace('POST /runner/reports', FakeHttpClient::json(['recorded' => true]), FakeHttpClient::json(['message' => 'Invalid.', 'errors' => ['deployments.0' => ['Looks like a key.']]], 422), FakeHttpClient::json(['recorded' => true]));
 
         $this->assertSame(Runner::OK, $this->runner()->run());
         $this->assertSame(['run', 'outcome', 'rotated_at', 'new_key', 'old_keys_expire_at'], array_keys($this->reports()[1]));
@@ -472,7 +605,7 @@ final class RunnerTest extends TestCase
         }
     }
 
-    private function runner(?\Closure $mask = null): Runner
+    private function runner(?\Closure $mask = null, bool $waitForDeploys = true, ?OwnApp $ownApp = null): Runner
     {
         $clock = static fn (): DateTimeImmutable => new DateTimeImmutable('2026-11-17T10:00:00', new DateTimeZone('UTC'));
 
@@ -480,22 +613,62 @@ final class RunnerTest extends TestCase
             new ComplyRobinClient($this->http, 'https://api.complyrobin.com/v1', self::RUNNER_TOKEN),
             new Rotator(['openai' => new OpenAiSource(new OpenAiClient($this->http, 'sk-admin-test'))], ['laravel_cloud' => new LaravelCloudDestination(new LaravelCloudClient($this->http, 'lc-token'))], $clock, $mask, sleep: static function (int $seconds): void {}, progress: function (string $line): void {
                 $this->output[] = $line;
-            }),
+            }, ownApp: $ownApp),
             [self::RUNNER_TOKEN],
             function (string $line): void {
                 $this->output[] = $line;
             },
             static function (int $seconds): void {},
             new Checker(['OpenAI' => new OpenAiSource(new OpenAiClient($this->http, 'sk-admin-test'))]),
+            $waitForDeploys,
         );
+    }
+
+    /**
+     * The outcomes the runner reported, without the progress reports it sends on the way.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function reports(): array
+    {
+        return array_values(array_filter($this->allReports(), static fn (array $report): bool => $report['outcome'] !== 'deploying'));
     }
 
     /**
      * @return list<array<string, mixed>>
      */
-    private function reports(): array
+    private function progressReports(): array
+    {
+        return array_values(array_filter($this->allReports(), static fn (array $report): bool => $report['outcome'] === 'deploying'));
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function allReports(): array
     {
         return array_map(fn (Request $request): array => $request->json, $this->http->sentTo('POST', '/runner/reports'));
+    }
+
+    /**
+     * A finish job: what ComplyRobin hands back after a progress report.
+     *
+     * @param  array<string, mixed>  $started
+     */
+    private function finishJob(array $started = []): array
+    {
+        return ['action' => 'finish', 'started' => $started + [
+            'rotated_at' => '2026-11-17T09:50:00Z',
+            'since' => '2026-11-17T09:50:05Z',
+            'new_key' => ['id' => 'key_new', 'hint' => 'WXYZ', 'expires_at' => null],
+            'deploying' => [['type' => 'laravel_cloud', 'target' => 'env-1', 'id' => 'dep-1']],
+            'confirm' => [['type' => 'laravel_cloud', 'target' => 'env-1', 'setting' => 'OPENAI_API_KEY', 'ends_with' => 'WXYZ']],
+        ]] + $this->job();
+    }
+
+    private function deploymentIs(string $status): void
+    {
+        $this->http = $this->replace('GET /deployments/dep-1', FakeHttpClient::json(['data' => ['id' => 'dep-1', 'attributes' => ['status' => $status]]]));
     }
 
     private function replace(string $route, Response ...$answers): FakeHttpClient

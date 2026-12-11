@@ -14,7 +14,7 @@ Not every provider can be rotated. **Stripe** secret keys can only be rolled in 
 2. It asks the provider for a new key for that credential's own service account or IAM user. For OpenAI it makes the service account the first time.
 3. It **tries the new key** with one harmless call. A key that doesn't work is deleted again and goes nowhere.
 4. It writes the key into each place you listed. Laravel Cloud and GitHub secrets are sealed so only they can open them.
-5. It redeploys what you asked it to, and **waits until each deployment has finished**. If one fails, it stops here: the old key keeps working and is not retired.
+5. It redeploys what you asked it to, and **waits until each deployment has finished**. If one fails, it stops here: the old key keeps working and is not retired. It tells ComplyRobin the key is saved first, so if the runner is cut off while it waits, its next run picks the rotation up and finishes it.
 6. Only then does it retire the older keys, after a grace period (48 hours). OpenAI can set a key to expire, so this happens straight away. AWS and Google Cloud can't, so ComplyRobin asks the runner to switch the old keys off once the 48 hours have passed. Switched-off keys can be switched back on in AWS or Google Cloud if something still needed one; the next rotation deletes them.
 7. It tells ComplyRobin how it went: the new key's id and a short hint, never the key.
 
@@ -91,7 +91,9 @@ composer require complyrobin/runner
 
 Add `COMPLYROBIN_TOKEN` and the access you need to `.env`. In a Laravel app the runner's own access has its own names, so it never uses your app's `AWS_ACCESS_KEY_ID` (which may be the very key it rotates): `COMPLYROBIN_OPENAI_ADMIN_KEY`, `COMPLYROBIN_AWS_ACCESS_KEY_ID`, `COMPLYROBIN_AWS_SECRET_ACCESS_KEY`, `COMPLYROBIN_GOOGLE_CLOUD_CREDENTIALS`, `COMPLYROBIN_LARAVEL_CLOUD_API_TOKEN`, `COMPLYROBIN_GH_SECRETS_TOKEN`, `COMPLYROBIN_FORGE_API_TOKEN`, `COMPLYROBIN_VERCEL_TOKEN`. See `php artisan vendor:publish --tag=complyrobin-runner-config`.
 
-The runner then runs every hour from your app's scheduler by itself. `php artisan complyrobin:rotate --check` tests it. Set `COMPLYROBIN_SCHEDULE=false` to schedule it yourself.
+The runner then runs every ten minutes from your app's scheduler by itself (a run with nothing due is one small request). `php artisan complyrobin:rotate --check` tests it. Set `COMPLYROBIN_SCHEDULE=false` to schedule it yourself.
+
+When the key goes into the same app the runner lives in, the redeploy restarts the runner too. So inside a Laravel app the runner doesn't wait for the redeploy: it saves the key, starts the redeploy, and at its next run checks the redeploy finished before it retires the old keys. Set `COMPLYROBIN_LARAVEL_CLOUD_ENVIRONMENT` to the id of the app's Laravel Cloud environment and it also checks that the app's own setting really is the new key first. Set `COMPLYROBIN_WAIT_FOR_DEPLOYS=true` only if the app never redeploys itself.
 
 This keeps your admin tokens inside your app, so a GitHub repository of its own is still the safer home for the runner.
 

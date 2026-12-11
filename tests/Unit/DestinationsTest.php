@@ -250,6 +250,7 @@ final class DestinationsTest extends TestCase
         ]);
 
         $this->assertSame([
+            'COMPLYROBIN_WAIT_FOR_DEPLOYS' => 'false',
             'COMPLYROBIN_TOKEN' => 'crr_x',
             'OPENAI_ADMIN_KEY' => 'sk-admin',
             'AWS_ACCESS_KEY_ID' => 'AKIARUNNER',

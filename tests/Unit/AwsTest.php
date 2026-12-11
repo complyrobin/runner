@@ -87,6 +87,26 @@ final class AwsTest extends TestCase
     }
 
     #[Test]
+    public function it_finishes_a_rotation_knowing_the_new_key_by_its_short_id_only(): void
+    {
+        $this->keys[] = ['id' => self::NEW_ID, 'status' => 'Active'];
+        $routes = new \ReflectionProperty(FakeHttpClient::class, 'routes');
+        $routes->setValue($this->http, ['POST /runner/claims' => [FakeHttpClient::json(['jobs' => [['action' => 'finish', 'started' => [
+            'rotated_at' => '2026-11-17T09:50:00Z',
+            'since' => '2026-11-17T09:50:05Z',
+            'new_key' => ['id' => 'AKIA…0001', 'hint' => '0001', 'expires_at' => null],
+            'deploying' => [['type' => 'laravel_cloud', 'target' => 'env-1', 'id' => 'dep-1']],
+        ]] + $this->job()]]), FakeHttpClient::json(['jobs' => []])]] + $routes->getValue($this->http));
+
+        $this->assertSame(Runner::OK, $this->runner()->run());
+
+        $this->assertSame('succeeded', $this->reports()[0]['outcome']);
+        $this->assertSame('AKIA…0001', $this->reports()[0]['new_key']['id']);
+        $this->assertTrue($this->reports()[0]['retire_later']);
+        $this->assertSame('Active', $this->keyStatus('AKIAOLDKEY0000000009'));
+    }
+
+    #[Test]
     public function it_rotates_an_iam_users_key_puts_both_parts_in_place_and_leaves_the_old_key_for_later(): void
     {
         $this->assertSame(Runner::OK, $this->runner()->run());
@@ -273,7 +293,10 @@ final class AwsTest extends TestCase
      */
     private function reports(): array
     {
-        return array_map(fn (Request $request): array => $request->json, $this->http->sentTo('POST', '/runner/reports'));
+        return array_values(array_filter(
+            array_map(fn (Request $request): array => $request->json, $this->http->sentTo('POST', '/runner/reports')),
+            static fn (array $report): bool => $report['outcome'] !== 'deploying',
+        ));
     }
 
     private function replace(string $route, Response ...$answers): FakeHttpClient

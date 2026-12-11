@@ -31,6 +31,8 @@ final readonly class Config
         private ?string $gitHubToken = null,
         private ?string $forgeToken = null,
         private ?string $vercelToken = null,
+        public bool $waitForDeploys = true,
+        public ?string $ownLaravelCloudEnvironment = null,
     ) {}
 
     /**
@@ -75,6 +77,8 @@ final readonly class Config
             gitHubToken: $value('GH_SECRETS_TOKEN'),
             forgeToken: $value('FORGE_API_TOKEN'),
             vercelToken: $value('VERCEL_TOKEN'),
+            waitForDeploys: ! in_array(strtolower($value('COMPLYROBIN_WAIT_FOR_DEPLOYS') ?? 'true'), ['false', '0', 'no', 'off'], true),
+            ownLaravelCloudEnvironment: $value('COMPLYROBIN_LARAVEL_CLOUD_ENVIRONMENT'),
         );
     }
 

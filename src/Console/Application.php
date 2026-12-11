@@ -45,6 +45,9 @@ final readonly class Application
           VERCEL_TOKEN               A Vercel token, to update environment variables and redeploy.
 
           COMPLYROBIN_API_URL        Optional. Defaults to https://api.complyrobin.com/v1.
+          COMPLYROBIN_WAIT_FOR_DEPLOYS
+                                     Optional. Set to false to stop once a redeploy has started and finish the
+                                     rotation at the next run, for a runner inside the app it redeploys.
         TXT;
 
     /** @var Closure(string): void */

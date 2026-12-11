@@ -238,7 +238,10 @@ final class GoogleCloudTest extends TestCase
      */
     private function reports(): array
     {
-        return array_map(fn (Request $request): array => $request->json, $this->http->sentTo('POST', '/runner/reports'));
+        return array_values(array_filter(
+            array_map(fn (Request $request): array => $request->json, $this->http->sentTo('POST', '/runner/reports')),
+            static fn (array $report): bool => $report['outcome'] !== 'deploying',
+        ));
     }
 
     private function withFirstClaim(array $job): FakeHttpClient
