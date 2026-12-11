@@ -28,6 +28,10 @@ use Throwable;
  * failure at any step leaves the app running. Where the provider can't set a key to expire (AWS, Google Cloud),
  * step 5 happens later, as a retire job from ComplyRobin once the grace period has passed.
  *
+ * A rotation is two halves. start() does steps 1 to 3 and starts the redeploys; finish() sees them through and
+ * does step 5. Between the two, nothing but ids and times is needed (Started), so the second half can run in a later
+ * check-in: a runner inside the app it redeploys is replaced by that very redeploy, and finishes once it is back.
+ *
  * Returns the report; throws StepFailed with a message that is safe to send to ComplyRobin.
  */
 final readonly class Rotator
@@ -74,6 +78,7 @@ final readonly class Rotator
      * @param  (Closure(string): void)|null  $mask  hides a value from CI logs (GitHub's add-mask)
      * @param  (Closure(int): void)|null  $sleep
      * @param  (Closure(string): void)|null  $progress  prints what the runner is waiting for
+     * @param  OwnApp|null  $ownApp  the Laravel Cloud environment the runner itself runs in, when it knows
      */
     public function __construct(
         private array $sources,
@@ -82,6 +87,7 @@ final readonly class Rotator
         ?Closure $mask = null,
         ?Closure $sleep = null,
         ?Closure $progress = null,
+        private ?OwnApp $ownApp = null,
     ) {
         $this->clock = $clock ?? static fn (): DateTimeImmutable => new DateTimeImmutable('now', new DateTimeZone('UTC'));
         $this->mask = $mask ?? static function (string $value): void {};
@@ -92,11 +98,23 @@ final readonly class Rotator
     }
 
     /**
+     * The whole rotation in one go, waiting for the redeploys.
+     *
      * @return array<string, mixed>
      *
      * @throws StepFailed
      */
     public function rotate(Job $job): array
+    {
+        return $this->finish($job, $this->start($job)) ?? throw new StepFailed('deploy', 'The redeploy did not finish. '.self::kept());
+    }
+
+    /**
+     * The first half: make the key, test it, save it everywhere and start the redeploys.
+     *
+     * @throws StepFailed
+     */
+    public function start(Job $job): Started
     {
         $source = $this->source($job, 'mint');
         $places = $this->places($job);
@@ -106,26 +124,48 @@ final readonly class Rotator
         try {
             $this->verify($job, $source, $key);
             $rotatedAt = $this->push($job, $source, $key, $places);
+            $confirm = self::confirmations($key, $places);
         } finally {
             $key->forget();
         }
 
-        $deployments = $this->deploy($places);
+        return new Started($key->id, $hint, $key->expiresAt, $rotatedAt, $this->deploy($places), $key->identity, $confirm);
+    }
+
+    /**
+     * The second half: once every redeploy has finished, retire the old keys and return the report.
+     *
+     * With $wait, keeps asking until the redeploys finish or the time is up. Without it, asks once and returns null
+     * when a redeploy is still going (or this app doesn't run on the new key yet), for a later check-in to try again.
+     *
+     * @return array<string, mixed>|null
+     *
+     * @throws StepFailed
+     */
+    public function finish(Job $job, Started $started, bool $wait = true): ?array
+    {
+        $source = $this->source($job, 'retire');
+
+        if (! $this->deployed($started, $wait) || ! $this->runsOnNewKey($started)) {
+            return null;
+        }
+
+        $key = $started->key();
         [$oldKeysExpireAt, $retireLater] = $this->retire($job, $source, $key);
 
         return array_filter([
             'run' => $job->run,
             'outcome' => 'succeeded',
-            'rotated_at' => self::iso($rotatedAt),
+            'rotated_at' => self::iso($started->rotatedAt),
             'new_key' => [
-                'id' => $key->id,
-                'hint' => $hint,
-                'expires_at' => $key->expiresAt === null ? null : self::iso(new DateTimeImmutable('@'.$key->expiresAt)),
+                'id' => $started->keyId,
+                'hint' => $started->hint,
+                'expires_at' => $started->expiresAt === null ? null : self::iso(new DateTimeImmutable('@'.$started->expiresAt)),
             ],
             'old_keys_expire_at' => $oldKeysExpireAt === null ? null : self::iso($oldKeysExpireAt),
             'retire_later' => $retireLater ? true : null,
-            'deployments' => $deployments,
-            'identity' => $key->identity === [] ? null : $key->identity,
+            'deployments' => $started->deploymentIds(),
+            'identity' => $started->identity === [] ? null : $started->identity,
         ], static fn (mixed $value): bool => $value !== null);
     }
 
@@ -281,11 +321,41 @@ final readonly class Rotator
     }
 
     /**
-     * Starts every redeploy the destinations ask for (each app once), then waits until all have finished. The old
-     * keys are only retired after this, so an app is never left with a key that has stopped working.
+     * What each Laravel Cloud app's setting ends with once it runs on the new key, so a runner inside that app can
+     * see for itself that the redeploy took. Four characters, the same as a hint; skipped for values that aren't a
+     * plain key (a key file).
      *
      * @param  list<array{settings: array<string, mixed>, service: KeyDestination}>  $places
-     * @return list<string> deployment ids
+     * @return list<array{type: string, target: string, setting: string, ends_with: string}>
+     */
+    private static function confirmations(NewKey $key, array $places): array
+    {
+        $confirm = [];
+
+        foreach ($places as ['settings' => $settings]) {
+            $value = $key->part((string) ($settings['value'] ?? 'key'));
+            $setting = $settings['secret_name'] ?? null;
+
+            if (($settings['type'] ?? null) !== 'laravel_cloud' || ! is_string($setting) || ! is_string($value) || strlen($value) < 16 || preg_match('/\s/', $value) === 1) {
+                continue;
+            }
+
+            foreach (is_array($settings['environment_ids'] ?? null) ? $settings['environment_ids'] : [] as $environment) {
+                if (is_string($environment) && $environment !== '') {
+                    $confirm[] = ['type' => 'laravel_cloud', 'target' => $environment, 'setting' => $setting, 'ends_with' => substr($value, -4)];
+                }
+            }
+        }
+
+        return $confirm;
+    }
+
+    /**
+     * Starts every redeploy the destinations ask for (each app once). The old keys are only retired after these
+     * have finished, so an app is never left with a key that has stopped working.
+     *
+     * @param  list<array{settings: array<string, mixed>, service: KeyDestination}>  $places
+     * @return list<array{type: string, target: string, id: string}>
      */
     private function deploy(array $places): array
     {
@@ -299,11 +369,11 @@ final readonly class Rotator
             }
 
             foreach ($found as $target) {
-                $targets[$service->name().'|'.$target] = ['service' => $service, 'target' => $target];
+                $targets[$service->name().'|'.$target] = ['type' => (string) ($settings['type'] ?? ''), 'service' => $service, 'target' => $target];
             }
         }
 
-        $running = [];
+        $started = [];
 
         foreach ($targets as $deployment) {
             $label = self::label($deployment['service'], $deployment['target']);
@@ -314,11 +384,33 @@ final readonly class Rotator
                 throw new StepFailed('deploy', "The new key is saved, but redeploying {$label} could not start, so the app may still use the old key. ".self::kept().' '.self::reason($exception), $exception);
             }
 
-            $running[] = [...$deployment, 'id' => $id, 'label' => $label, 'errors' => 0];
+            $started[] = ['type' => $deployment['type'], 'target' => $deployment['target'], 'id' => $id];
         }
 
-        $ids = array_values(array_filter(array_column($running, 'id'), static fn (string $id): bool => $id !== ''));
-        $waited = 0;
+        return $started;
+    }
+
+    /**
+     * True once every redeploy has finished. A failed one throws, and so does one that takes too long: measured
+     * from now when the rotation started in this process, and from the progress report when it is being finished
+     * later. False only without $wait, when a redeploy is still going.
+     */
+    private function deployed(Started $started, bool $wait): bool
+    {
+        $running = [];
+
+        foreach ($started->deployments as $deployment) {
+            $service = $this->destinations[$deployment['type']] ?? null;
+
+            if (! $service instanceof KeyDestination) {
+                throw new StepFailed('deploy', 'The new key is saved, but the runner could not tell whether the redeploy worked. '.self::kept().' '.self::missing($deployment['type'], "This runner can't follow {$deployment['type']} deployments yet. Update complyrobin/runner."));
+            }
+
+            $running[] = [...$deployment, 'service' => $service, 'label' => self::label($service, $deployment['target']), 'errors' => 0];
+        }
+
+        $waited = $started->resumed() ? max(0, ($this->clock)()->getTimestamp() - $started->deployingSince->getTimestamp()) : 0;
+        $told = false;
 
         while ($running !== []) {
             foreach ($running as $index => $deployment) {
@@ -326,7 +418,7 @@ final readonly class Rotator
                     $state = $deployment['service']->deployment($deployment['target'], $deployment['id']);
                     $running[$index]['errors'] = 0;
                 } catch (Throwable $exception) {
-                    if (++$running[$index]['errors'] >= 3) {
+                    if ($wait && ++$running[$index]['errors'] >= 3) {
                         throw new StepFailed('deploy', "The new key is saved, but the runner could not tell whether redeploying {$deployment['label']} worked. ".self::kept().' '.self::reason($exception), $exception);
                     }
 
@@ -350,15 +442,46 @@ final readonly class Rotator
                 throw new StepFailed('deploy', 'The new key is saved, but redeploying '.$labels.' was still going after '.intdiv(self::DEPLOY_TIMEOUT_SECONDS, 60).' minutes. '.self::kept());
             }
 
-            if ($waited === 0) {
+            if (! $wait) {
+                return false;
+            }
+
+            if (! $told) {
                 ($this->progress)('Waiting for '.implode(', ', array_column($running, 'label')).' to finish deploying.');
+                $told = true;
             }
 
             ($this->sleep)(self::DEPLOY_POLL_SECONDS);
             $waited += self::DEPLOY_POLL_SECONDS;
         }
 
-        return $ids;
+        return true;
+    }
+
+    /**
+     * A runner inside a Laravel Cloud app that was just redeployed looks at its own setting: when it doesn't end like
+     * the new key yet, the app isn't running on it, so the old keys must stay. Only a later check-in can tell (the
+     * process that started the redeploy still has the old settings), and only for the runner's own environment.
+     */
+    private function runsOnNewKey(Started $started): bool
+    {
+        if (! $this->ownApp instanceof OwnApp || ! $started->resumed()) {
+            return true;
+        }
+
+        foreach ($started->confirm as $confirm) {
+            if ($confirm['type'] !== 'laravel_cloud' || $confirm['target'] !== $this->ownApp->environmentId || $this->ownApp->runsOn($confirm['setting'], $confirm['ends_with'])) {
+                continue;
+            }
+
+            if (($this->clock)()->getTimestamp() - $started->deployingSince->getTimestamp() >= self::DEPLOY_TIMEOUT_SECONDS) {
+                throw new StepFailed('deploy', "The new key is saved and the redeploy finished, but this app's {$confirm['setting']} setting is still not the new key after ".intdiv(self::DEPLOY_TIMEOUT_SECONDS, 60).' minutes. '.self::kept());
+            }
+
+            return false;
+        }
+
+        return true;
     }
 
     /**

@@ -79,7 +79,8 @@ final readonly class AwsSource implements KeySource
 
         return count(array_filter(
             $this->client->listAccessKeys(Settings::required($settings, 'user_name')),
-            static fn (array $existing): bool => $existing['id'] !== $newId && $existing['status'] === 'Active',
+            // A rotation finished by a later check-in knows the new key by its short id only.
+            static fn (array $existing): bool => ($newId === null ? self::shortId($existing['id']) !== $key->id : $existing['id'] !== $newId) && $existing['status'] === 'Active',
         ));
     }
 

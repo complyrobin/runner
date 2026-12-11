@@ -14,8 +14,18 @@ return [
     // Leave empty unless ComplyRobin tells you otherwise.
     'api_url' => env('COMPLYROBIN_API_URL'),
 
-    // Run `php artisan complyrobin:rotate` every hour from the app's scheduler. Turn off to schedule it yourself.
+    // Run `php artisan complyrobin:rotate` every ten minutes from the app's scheduler. A check-in with nothing due is
+    // one small request. Turn off to schedule it yourself.
     'schedule' => (bool) env('COMPLYROBIN_SCHEDULE', true),
+
+    // After a new key is saved and the redeploy has started, the runner stops and finishes the rotation (retiring the
+    // old keys) at its next check-in, because a redeploy of this app replaces the runner while it waits. Turn on only
+    // when this app never redeploys itself.
+    'wait_for_deploys' => (bool) env('COMPLYROBIN_WAIT_FOR_DEPLOYS', false),
+
+    // Optional. The id of the Laravel Cloud environment this app runs in. With it, the runner checks that the app's
+    // own setting really is the new key after a redeploy, before any old key is retired.
+    'laravel_cloud_environment' => env('COMPLYROBIN_LARAVEL_CLOUD_ENVIRONMENT'),
 
     // Where keys are made. Set only the providers you use.
     'openai_admin_key' => env('COMPLYROBIN_OPENAI_ADMIN_KEY'),

@@ -11,11 +11,18 @@ use ComplyRobin\Runner\Exceptions\ApiError;
 use ComplyRobin\Runner\Exceptions\StepFailed;
 use ComplyRobin\Runner\Http\Response;
 use ComplyRobin\Runner\Support\Redact;
+use InvalidArgumentException;
 use Throwable;
 
 /**
  * One check-in: ask ComplyRobin what is due, rotate each credential, report each outcome. Run it on a schedule
- * (hourly is plenty). Exit code 0 when everything due was rotated, 1 when a rotation failed, 2 when the runner
+ * (hourly is plenty; every ten minutes when it doesn't wait for redeploys).
+ *
+ * After a key is saved and the redeploys have started, the runner sends ComplyRobin a progress report. A runner that
+ * waits ($waitForDeploys) then sees the redeploys through itself; if it is cut off, ComplyRobin hands the rotation
+ * to a later check-in as a finish job. A runner that doesn't wait (one inside the app it redeploys, which that very
+ * redeploy replaces) leaves the rest to its next check-in straight away.
+ * Exit code 0 when everything due was rotated, 1 when a rotation failed, 2 when the runner
  * could not talk to ComplyRobin at all.
  */
 final readonly class Runner
@@ -42,6 +49,7 @@ final readonly class Runner
      * @param  (Closure(string): void)|null  $output
      * @param  (Closure(int): void)|null  $sleep
      * @param  Checker|null  $checker  tests the runner's access when someone pressed Test in ComplyRobin
+     * @param  bool  $waitForDeploys  false to leave a rotation whose redeploys have started to the next check-in
      */
     public function __construct(
         private ComplyRobinClient $complyRobin,
@@ -50,6 +58,7 @@ final readonly class Runner
         ?Closure $output = null,
         ?Closure $sleep = null,
         private ?Checker $checker = null,
+        private bool $waitForDeploys = true,
     ) {
         $this->output = $output ?? static function (string $line): void {
             fwrite(STDOUT, $line.PHP_EOL);
@@ -124,11 +133,15 @@ final readonly class Runner
 
     private function handle(Job $job): bool
     {
-        $this->say($job->isRetire() ? "{$job->label()}: switching off the old keys." : "{$job->label()}: rotating.");
+        $this->say(match (true) {
+            $job->isRetire() => "{$job->label()}: switching off the old keys.",
+            $job->isFinish() => "{$job->label()}: finishing the rotation.",
+            default => "{$job->label()}: rotating.",
+        });
         $failed = ['run' => $job->run] + ($job->isRetire() ? ['action' => 'retire'] : []) + ['outcome' => 'failed'];
 
         try {
-            $report = $job->isRetire() ? $this->rotator->retireOldKeys($job) : $this->rotator->rotate($job);
+            $report = $job->isRetire() ? $this->rotator->retireOldKeys($job) : $this->rotate($job);
         } catch (StepFailed $failure) {
             $message = Redact::text($failure->getMessage(), 500, $this->secrets);
             $this->say("{$job->label()}: failed at {$failure->step}. {$message}");
@@ -138,9 +151,19 @@ final readonly class Runner
         } catch (Throwable $exception) {
             $message = 'The runner stopped unexpectedly. '.$this->explain($exception);
             $this->say("{$job->label()}: failed. {$message}");
-            $this->deliver($job, $failed + ['step' => $job->isRetire() ? 'retire' : 'mint', 'message' => Redact::text($message, 500, $this->secrets)]);
+            $this->deliver($job, $failed + ['step' => match (true) {
+                $job->isRetire() => 'retire',
+                $job->isFinish() => 'deploy',
+                default => 'mint',
+            }, 'message' => Redact::text($message, 500, $this->secrets)]);
 
             return false;
+        }
+
+        if ($report === null) {
+            $this->say("{$job->label()}: the new key is saved and the app is redeploying. The old keys are retired at a later check-in, once the redeploy has finished.");
+
+            return true;
         }
 
         $this->say($job->isRetire()
@@ -148,6 +171,68 @@ final readonly class Runner
             : "{$job->label()}: rotated. ".$this->summary($report));
 
         return $this->deliver($job, $report);
+    }
+
+    /**
+     * A rotation, or the rest of one. Null when its redeploys are still going and a later check-in finishes it.
+     *
+     * @return array<string, mixed>|null
+     *
+     * @throws StepFailed
+     */
+    private function rotate(Job $job): ?array
+    {
+        if ($job->isFinish()) {
+            try {
+                $started = Started::fromArray($job->started);
+            } catch (InvalidArgumentException $exception) {
+                throw new StepFailed('deploy', $exception->getMessage(), $exception);
+            }
+
+            return $this->rotator->finish($job, $started, $this->waitForDeploys);
+        }
+
+        $started = $this->rotator->start($job);
+
+        if ($started->deployments === []) {
+            return $this->rotator->finish($job, $started);
+        }
+
+        // Without ComplyRobin's word that it will hand the rotation back, the only safe place to finish it is here.
+        $handedOver = $this->progress($job, $started) && ! $this->waitForDeploys;
+
+        return $handedOver ? null : $this->rotator->finish($job, $started);
+    }
+
+    /**
+     * Tells ComplyRobin the key is saved and what is redeploying, so a later check-in can finish the rotation if
+     * this one can't. False when ComplyRobin didn't take it (an older ComplyRobin, or it can't be reached).
+     */
+    private function progress(Job $job, Started $started): bool
+    {
+        $report = ['run' => $job->run, 'outcome' => 'deploying', 'waiting' => $this->waitForDeploys] + $started->toArray();
+
+        for ($attempt = 1; $attempt <= 3; $attempt++) {
+            try {
+                $response = $this->complyRobin->report($report);
+            } catch (Throwable) {
+                $response = null;
+            }
+
+            if ($response instanceof Response && $response->status === 200) {
+                return true;
+            }
+
+            if ($response instanceof Response && $response->status < 500 && $response->status !== 429) {
+                return false;
+            }
+
+            if ($attempt < 3) {
+                ($this->sleep)(2 ** $attempt);
+            }
+        }
+
+        return false;
     }
 
     /**

@@ -23,6 +23,7 @@ final class LaravelSettings
         'github_token' => 'GH_SECRETS_TOKEN',
         'forge_token' => 'FORGE_API_TOKEN',
         'vercel_token' => 'VERCEL_TOKEN',
+        'laravel_cloud_environment' => 'COMPLYROBIN_LARAVEL_CLOUD_ENVIRONMENT',
     ];
 
     /**
@@ -33,7 +34,8 @@ final class LaravelSettings
      */
     public static function environment(array $config): array
     {
-        $environment = [];
+        // Inside an app the runner doesn't wait for redeploys unless told to: the redeploy may replace it.
+        $environment = ['COMPLYROBIN_WAIT_FOR_DEPLOYS' => ($config['wait_for_deploys'] ?? false) ? 'true' : 'false'];
 
         foreach (self::NAMES as $path => $name) {
             $value = $config;
