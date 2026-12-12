@@ -86,10 +86,19 @@ To test it, open **Actions, Rotate keys, Run workflow** and choose `check`, or p
 ### In a Laravel app
 
 ```sh
-composer require complyrobin/runner
+composer require complyrobin/runner && php artisan complyrobin:install
 ```
 
-Add `COMPLYROBIN_TOKEN` and the access you need to `.env`. In a Laravel app the runner's own access has its own names, so it never uses your app's `AWS_ACCESS_KEY_ID` (which may be the very key it rotates): `COMPLYROBIN_OPENAI_ADMIN_KEY`, `COMPLYROBIN_AWS_ACCESS_KEY_ID`, `COMPLYROBIN_AWS_SECRET_ACCESS_KEY`, `COMPLYROBIN_GOOGLE_CLOUD_CREDENTIALS`, `COMPLYROBIN_LARAVEL_CLOUD_API_TOKEN`, `COMPLYROBIN_GH_SECRETS_TOKEN`, `COMPLYROBIN_FORGE_API_TOKEN`, `COMPLYROBIN_VERCEL_TOKEN`. See `php artisan vendor:publish --tag=complyrobin-runner-config`.
+Run it in your project on your own computer. The guided setup:
+
+1. Shows a short code and opens ComplyRobin in your browser. You sign in, check the code and press **Allow**. The app receives its ComplyRobin token by itself.
+2. Asks for an OpenAI admin key and a Laravel Cloud API token, hidden as you type, and tests each one.
+3. Asks which Laravel Cloud application and environment this project is, and saves the settings there as sealed secrets. For an app that isn't on Laravel Cloud it offers to write them to `.env` instead.
+4. Sends ComplyRobin the first test, so the lists you pick from are filled.
+
+Then commit `composer.json` and `composer.lock` and deploy. Your admin tokens go from your keyboard to OpenAI, to Laravel Cloud and into your own app's settings. They are never sent to ComplyRobin.
+
+To set it up by hand instead, add `COMPLYROBIN_TOKEN` and the access you need to `.env` (or your host's settings). The guided setup covers OpenAI and Laravel Cloud, so add the settings for AWS, Google Cloud or other places by hand too. In a Laravel app the runner's own access has its own names, so it never uses your app's `AWS_ACCESS_KEY_ID` (which may be the very key it rotates): `COMPLYROBIN_OPENAI_ADMIN_KEY`, `COMPLYROBIN_AWS_ACCESS_KEY_ID`, `COMPLYROBIN_AWS_SECRET_ACCESS_KEY`, `COMPLYROBIN_GOOGLE_CLOUD_CREDENTIALS`, `COMPLYROBIN_LARAVEL_CLOUD_API_TOKEN`, `COMPLYROBIN_GH_SECRETS_TOKEN`, `COMPLYROBIN_FORGE_API_TOKEN`, `COMPLYROBIN_VERCEL_TOKEN`. See `php artisan vendor:publish --tag=complyrobin-runner-config`.
 
 The runner then runs every ten minutes from your app's scheduler by itself (a run with nothing due is one small request). `php artisan complyrobin:rotate --check` tests it. Set `COMPLYROBIN_SCHEDULE=false` to schedule it yourself.
 

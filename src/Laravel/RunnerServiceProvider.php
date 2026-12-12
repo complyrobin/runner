@@ -8,7 +8,7 @@ use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\ServiceProvider;
 
 /**
- * Adds the runner to a Laravel app: config/complyrobin-runner.php, `php artisan complyrobin:rotate`, and a run every
+ * Adds the runner to a Laravel app: config/complyrobin-runner.php, `php artisan complyrobin:rotate`, the guided setup `php artisan complyrobin:install`, and a run every
  * ten minutes from the app's scheduler once a token is set. Laravel finds this provider by itself (package discovery).
  */
 final class RunnerServiceProvider extends ServiceProvider
@@ -24,7 +24,7 @@ final class RunnerServiceProvider extends ServiceProvider
             return;
         }
 
-        $this->commands([RotateCommand::class]);
+        $this->commands([RotateCommand::class, InstallCommand::class]);
 
         $this->publishes([
             __DIR__.'/../../config/complyrobin-runner.php' => $this->app->configPath('complyrobin-runner.php'),
